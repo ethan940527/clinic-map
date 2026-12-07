@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: write   # 60일 비활동 자동 중지 방지용
   pages: write
   id-token: write
 
@@ -17,12 +18,19 @@ concurrency:
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # 저장소에 커밋이 60일간 없으면 GitHub이 예약 실행을 꺼버린다 → 매번 다시 켜서 타이머 초기화
+      - name: 예약 실행 유지
+        run: gh api -X PUT repos/${{ github.repository }}/actions/workflows/update.yml/enable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        continue-on-error: true
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
       - run: npm install
