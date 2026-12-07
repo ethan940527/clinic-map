@@ -27,23 +27,29 @@ function deptOf(name, subjects) {
 
 const ymd = (s) => (s ? +String(s).replace(/-/g, '').slice(0, 8) || 0 : 0);
 
-async function page(key, pageNo, tries = 4) {
+// 공공데이터포털 API는 가끔 느려지거나 오류(HTML·XML 응답 포함)를 돌려준다.
+// 한 페이지가 실패해도 전체가 멈추지 않도록 시간 제한 + 넉넉한 재시도를 둔다.
+async function page(key, pageNo, tries = 6) {
   const qs = new URLSearchParams({ serviceKey: key, pageNo, numOfRows: ROWS, returnType: 'json' });
+  let lastErr;
   for (let i = 0; i < tries; i++) {
     try {
-      const res = await fetch(`${BASE}?${qs}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const j = await res.json();
+      const res = await fetch(`${BASE}?${qs}`, { signal: AbortSignal.timeout(30000) });
+      const text = await res.text();
+      if (!res.ok) throw new Error(`HTTP ${res.status} ${text.slice(0, 150)}`);
+      let j;
+      try { j = JSON.parse(text); } catch { throw new Error(`JSON 아님: ${text.slice(0, 150)}`); }
       const body = j?.response?.body;
       if (!body) throw new Error(JSON.stringify(j).slice(0, 200));
       let items = body.items?.item || [];
       if (!Array.isArray(items)) items = [items];
       return { items, total: +body.totalCount || 0 };
     } catch (e) {
-      if (i === tries - 1) throw e;
-      await sleep(1000 * (i + 1));
+      lastErr = e;
+      if (i < tries - 1) await sleep(Math.min(5000 * 2 ** i, 60000)); // 5s,10s,20s,40s,60s
     }
   }
+  throw new Error(`${pageNo}페이지: ${lastErr?.name === 'TimeoutError' ? '응답 시간 초과' : lastErr?.message}`);
 }
 
 async function getKey() {
@@ -83,17 +89,39 @@ async function getKey() {
   };
 
   first.items.forEach(handle);
+  let failed = [];
   for (let p = 2; p <= pages; p++) {
-    const { items } = await page(key, p);
-    items.forEach(handle);
+    try {
+      const { items } = await page(key, p);
+      items.forEach(handle);
+    } catch (e) {
+      console.warn(`  ! ${e.message} → 나중에 다시 시도`);
+      failed.push(p);
+    }
     if (p % 50 === 0) console.log(`  ${p}/${pages}`);
     await sleep(60);
   }
+
+  // 실패한 페이지는 1분 쉬었다가 최대 3번 더 시도
+  for (let round = 1; round <= 3 && failed.length; round++) {
+    console.log(`실패 ${failed.length}페이지 재시도 (${round}/3)`);
+    await sleep(60000);
+    const still = [];
+    for (const p of failed) {
+      try { (await page(key, p)).items.forEach(handle); } catch (e) { console.warn(`  ! ${e.message}`); still.push(p); }
+      await sleep(200);
+    }
+    failed = still;
+  }
+  // 그래도 남은 실패가 전체의 1%를 넘으면 배포하지 않는다 (이전 데이터가 그대로 유지됨)
+  if (failed.length > Math.max(1, pages * 0.01)) throw new Error(`${failed.length}/${pages}페이지 수집 실패: ${failed.slice(0, 20).join(', ')}`);
+  if (failed.length) console.warn(`경고: ${failed.length}페이지(${failed.join(', ')})는 끝내 못 받아서 빼고 진행`);
 
   const out = {
     updatedAt: new Date().toISOString(),
     dataDate: latest, // 원천 데이터 갱신일 (보통 이틀 전)
     closedSince: cutoff,
+    missingPages: failed.length,
     depts: [...deptIdx.keys()],
     // [위도, 경도, 진료과번호, 인허가일, 폐업일(0=영업중), 이름]
     rows,
